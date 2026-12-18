@@ -2,140 +2,151 @@ package com.aaouanouk.xspdf
 
 import android.app.Activity
 import android.content.Intent
+import android.database.Cursor
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.webkit.JavascriptInterface
-import android.webkit.WebView
+import android.widget.Toast
 import androidx.core.content.FileProvider
-import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
-import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
-import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 
 class PdfScannerBridge(
-    private val activity: MainActivity,
-    private val webView: WebView
+    private val activity: Activity,
+    private val onRequestOpenPdf: () -> Unit,
+    private val onRequestScan: () -> Unit
 ) {
-    private var currentPfd: ParcelFileDescriptor? = null
-    private var currentRenderer: PdfRenderer? = null
-    private var currentPdfFile: File? = null
+    private var fileDescriptor: ParcelFileDescriptor? = null
+    private var pdfRenderer: PdfRenderer? = null
+    private var currentFile: File? = null
+
+    @JavascriptInterface
+    fun isNativeReady(): Boolean = true
+
+    @JavascriptInterface
+    fun openPdfPicker() {
+        activity.runOnUiThread { onRequestOpenPdf() }
+    }
 
     @JavascriptInterface
     fun startDocumentScan() {
-        activity.runOnUiThread {
-            val options = GmsDocumentScannerOptions.Builder()
-                .setGalleryImportAllowed(true)
-                .setPageLimit(30)
-                .setResultFormats(
-                    GmsDocumentScannerOptions.RESULT_FORMAT_PDF,
-                    GmsDocumentScannerOptions.RESULT_FORMAT_JPEG
-                )
-                .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
-                .build()
-
-            val scanner = GmsDocumentScanning.getClient(options)
-            scanner.getStartScanIntent(activity)
-                .addOnSuccessListener { intentSender ->
-                    activity.launchScanner(intentSender)
-                }
-                .addOnFailureListener { err ->
-                    notifyJs("onScanError", err.message ?: "Scanner indisponible")
-                }
-        }
+        activity.runOnUiThread { onRequestScan() }
     }
 
-    fun handleScanResult(data: Intent?) {
-        val result = GmsDocumentScanningResult.fromActivityResultIntent(data) ?: return
-        val pdf = result.pdf ?: return
-        try {
-            val scansDir = File(activity.getExternalFilesDir(null), "XSPdf_Scans")
-            if (!scansDir.exists()) scansDir.mkdirs()
-            val outFile = File(scansDir, "Scan_XSPdf_${System.currentTimeMillis()}.pdf")
-            activity.contentResolver.openInputStream(pdf.uri)?.use { input ->
-                FileOutputStream(outFile).use { output -> input.copyTo(output) }
-            }
-            openPdfFile(outFile)
-            notifyJs("onScanCompleted", outFile.absolutePath)
-        } catch (e: Exception) {
-            notifyJs("onScanError", e.message ?: "Erreur sauvegarde PDF")
-        }
-    }
-
-    fun openPdfFromUri(uri: Uri) {
-        try {
-            val cacheFile = File(activity.cacheDir, "current_xspdf.pdf")
-            activity.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(cacheFile).use { output -> input.copyTo(output) }
-            }
-            openPdfFile(cacheFile)
-        } catch (e: Exception) {
-            notifyJs("onPdfError", e.message ?: "Impossible d'ouvrir le PDF")
-        }
-    }
-
-    private fun openPdfFile(file: File) {
-        currentRenderer?.close()
-        currentPfd?.close()
-        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-        val renderer = PdfRenderer(pfd)
-        currentPdfFile = file
-        currentPfd = pfd
-        currentRenderer = renderer
-
-        val info = JSONObject().apply {
+    @Synchronized
+    fun openLocalPdf(file: File, isScanned: Boolean): String {
+        closeCurrentPdf()
+        currentFile = file
+        fileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        pdfRenderer = PdfRenderer(fileDescriptor!!)
+        val count = pdfRenderer?.pageCount ?: 0
+        return JSONObject().apply {
             put("name", file.name)
-            put("pageCount", renderer.pageCount)
-            put("path", file.absolutePath)
-        }
-        notifyJs("onPdfLoaded", info.toString())
+            put("pageCount", count)
+            put("sizeBytes", file.length())
+            put("isScanned", isScanned)
+        }.toString()
     }
 
     @JavascriptInterface
-    fun renderPageBase64(pageIndex: Int, scale: Float): String {
-        val renderer = currentRenderer ?: return ""
+    @Synchronized
+    fun renderPageBase64(pageIndex: Int, scalePercent: Int): String {
+        val renderer = pdfRenderer ?: return ""
         if (pageIndex < 0 || pageIndex >= renderer.pageCount) return ""
+        val page = renderer.openPage(pageIndex)
         return try {
-            renderer.openPage(pageIndex).use { page ->
-                val clampedScale = scale.coerceIn(0.5f, 3.0f)
-                val w = (page.width * clampedScale).toInt().coerceAtLeast(100)
-                val h = (page.height * clampedScale).toInt().coerceAtLeast(100)
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                bmp.eraseColor(android.graphics.Color.WHITE)
-                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                val baos = ByteArrayOutputStream()
-                bmp.compress(Bitmap.CompressFormat.JPEG, 88, baos)
-                bmp.recycle()
-                "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-            }
-        } catch (e: Exception) {
-            ""
+            val scale = (scalePercent.coerceIn(50, 250) / 100f) * 1.6f
+            val width = (page.width * scale).toInt().coerceAtLeast(1)
+            val height = (page.height * scale).toInt().coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            bitmap.recycle()
+            "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } finally {
+            page.close()
         }
     }
 
     @JavascriptInterface
     fun shareCurrentPdf() {
-        val file = currentPdfFile ?: return
+        val file = currentFile ?: return
         activity.runOnUiThread {
-            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
-            val share = Intent(Intent.ACTION_SEND).apply {
-                type = "application/pdf"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try {
+                val uri = FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    file
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/pdf"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                activity.startActivity(Intent.createChooser(shareIntent, "Partager / Enregistrer le PDF"))
+            } catch (e: Exception) {
+                Toast.makeText(activity, "Partage impossible : ${e.message}", Toast.LENGTH_SHORT).show()
             }
-            activity.startActivity(Intent.createChooser(share, "Partager le PDF via XSPdf"))
         }
     }
 
-    private fun notifyJs(fn: String, payload: String) {
-        val escaped = JSONObject.quote(payload)
+    @JavascriptInterface
+    fun saveCurrentPdfToDownloads() {
+        val file = currentFile ?: return
         activity.runOnUiThread {
-            webView.evaluateJavascript("if(window.$fn){window.$fn($escaped);}", null)
+            try {
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                val dest = File(downloadsDir, file.name)
+                FileInputStream(file).use { input ->
+                    FileOutputStream(dest).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                Toast.makeText(activity, "Enregistré dans Téléchargements : ${file.name}", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(activity, "Erreur de sauvegarde : ${e.message}", Toast.LENGTH_SHORT).show()
+            }
         }
+    }
+
+    fun resolveDisplayName(uri: Uri): String? {
+        var name: String? = null
+        val cursor: Cursor? = activity.contentResolver.query(uri, null, null, null, null)
+        cursor?.use {
+            if (it.moveToFirst()) {
+                val idx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) name = it.getString(idx)
+            }
+        }
+        return name
+    }
+
+    @Synchronized
+    fun closeCurrentPdf() {
+        try {
+            pdfRenderer?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            fileDescriptor?.close()
+        } catch (_: Exception) {
+        }
+        pdfRenderer = null
+        fileDescriptor = null
     }
 }
